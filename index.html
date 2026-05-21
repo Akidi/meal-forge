@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>Meal Forge</title>
+<meta name="theme-color" content="#0d0d0d" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Meal Forge" />
+<script>
+// Inline PWA manifest
+(function(){
+  const icon = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='512' height='512' rx='96' fill='%230d0d0d'/><text x='256' y='340' font-size='280' text-anchor='middle' fill='white'>🧱</text></svg>`;
+  const iconUrl = `data:image/svg+xml,${icon}`;
+  const manifest = {
+    name:"Meal Forge",short_name:"Meal Forge",
+    start_url:".",display:"standalone",
+    background_color:"#0d0d0d",theme_color:"#0d0d0d",
+    description:"Weight loss meal builder with macros",
+    icons:[{src:iconUrl,sizes:"512x512",type:"image/svg+xml",purpose:"any maskable"}]
+  };
+  const blob = new Blob([JSON.stringify(manifest)],{type:"application/json"});
+  const link = document.createElement("link");
+  link.rel="manifest"; link.href=URL.createObjectURL(blob);
+  document.currentScript.after(link);
+})();
+// Inline service worker (caches app shell for offline use)
+if("serviceWorker" in navigator){
+  window.addEventListener("load",()=>{
+    const sw=`
+      const CACHE="meal-forge-v1";
+      const SHELL=[
+        "https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap",
+        "https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js",
+        "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js",
+        "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"
+      ];
+      self.addEventListener("install",e=>{
+        e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL).catch(()=>{})));
+        self.skipWaiting();
+      });
+      self.addEventListener("activate",e=>{
+        e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));
+        self.clients.claim();
+      });
+      self.addEventListener("fetch",e=>{
+        e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).then(res=>{
+          if(res.ok&&e.request.url.startsWith("https://")){
+            const clone=res.clone();
+            caches.open(CACHE).then(c=>c.put(e.request,clone));
+          }
+          return res;
+        }).catch(()=>caches.match(e.request))));
+      });
+    `;
+    const blob=new Blob([sw],{type:"application/javascript"});
+    navigator.serviceWorker.register(URL.createObjectURL(blob)).catch(()=>{});
+  });
+}
+</script>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #0d0d0d; font-family: 'DM Sans', sans-serif; -webkit-tap-highlight-color: transparent; }
+  input::-webkit-outer-spin-button, input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  input[type=number] { -moz-appearance: textfield; }
+  * { -webkit-font-smoothing: antialiased; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback, useRef, useEffect } = React;
+
+function useLocalStorage(key, defaultValue) {
+  const [value, setValue] = useState(() => {
+    try {
+      const stored = localStorage.getItem(key);
+      return stored ? JSON.parse(stored) : defaultValue;
+    } catch { return defaultValue; }
+  });
+  const set = useCallback((v) => {
+    setValue(prev => {
+      const next = typeof v === "function" ? v(prev) : v;
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, [key]);
+  return [value, set];
+}
+
+const USDA_KEY  = "DEMO_KEY";
+const USDA_BASE = "https://api.nal.usda.gov/fdc/v1";
+
+const ACTIVITY = [
+  { label: "Desk job / minimal movement",  value: 1.2   },
+  { label: "Light movement / some walking",value: 1.375 },
+  { label: "Moderate / on feet a lot",     value: 1.55  },
+  { label: "Very active / physical job",   value: 1.725 },
+];
+
+const GOALS = [
+  { label: "Lose ~0.5 lb/week (mild)",       deficit: 250 },
+  { label: "Lose ~1 lb/week (steady)",        deficit: 500 },
+  { label: "Lose ~1.5 lb/week (aggressive)", deficit: 750 },
+  { label: "Maintain weight",                 deficit: 0   },
+];
+
+const QUICK_ITEMS = {
+  protein: [
+    { name:"Chicken Thigh",      emoji:"🍗", cal100:209, p100:20,  f100:12,  c100:0  },
+    { name:"Ground Beef 90/10",  emoji:"🥩", cal100:215, p100:26,  f100:10,  c100:0  },
+    { name:"Ground Turkey 93%",  emoji:"🦃", cal100:163, p100:22,  f100:7,   c100:0  },
+    { name:"Small Shrimp",       emoji:"🍤", cal100:99,  p100:20,  f100:1,   c100:0  },
+    { name:"Whole Eggs",         emoji:"🥚", cal100:143, p100:13,  f100:10,  c100:1  },
+    { name:"Lentils (cooked)",   emoji:"🫘", cal100:116, p100:9,   f100:0.4, c100:20 },
+  ],
+  carb: [
+    { name:"Brown Rice (cooked)",  emoji:"🌾", cal100:111, p100:2.6, f100:0.9, c100:23 },
+    { name:"Quinoa (cooked)",      emoji:"🌿", cal100:120, p100:4.4, f100:1.9, c100:22 },
+    { name:"Sweet Potato",         emoji:"🍠", cal100:86,  p100:1.6, f100:0.1, c100:20 },
+    { name:"Red Potato",           emoji:"🥔", cal100:77,  p100:2,   f100:0.1, c100:17 },
+    { name:"Black Beans (cooked)", emoji:"🫘", cal100:132, p100:8.9, f100:0.4, c100:23 },
+    { name:"Cauliflower Rice",     emoji:"⬜", cal100:25,  p100:1.9, f100:0.3, c100:5  },
+    { name:"Chickpeas",            emoji:"⚪", cal100:164, p100:9,   f100:2.6, c100:27 },
+  ],
+  veggie: [
+    { name:"Broccoli",           emoji:"🥦", cal100:34,  p100:2.8, f100:0.4, c100:7   },
+    { name:"Spinach",            emoji:"🥬", cal100:23,  p100:2.9, f100:0.4, c100:3.6 },
+    { name:"Bell Peppers",       emoji:"🫑", cal100:31,  p100:1,   f100:0.3, c100:7   },
+    { name:"Zucchini",           emoji:"🥒", cal100:17,  p100:1.2, f100:0.3, c100:3.1 },
+    { name:"Frozen Corn",        emoji:"🌽", cal100:86,  p100:3.4, f100:1.2, c100:19  },
+    { name:"Mixed Stir Fry Veg", emoji:"🥕", cal100:35,  p100:2,   f100:0.2, c100:7   },
+    { name:"Green Beans",        emoji:"🫛", cal100:31,  p100:1.8, f100:0.1, c100:7   },
+    { name:"Edamame",            emoji:"🟢", cal100:122, p100:11,  f100:5,   c100:10  },
+  ],
+};
+
+const CAT = {
+  protein:{ bg:"#1e0a0a", border:"#e05252" },
+  carb:   { bg:"#1a1500", border:"#d4a820" },
+  veggie: { bg:"#091509", border:"#4caf50" },
+  search: { bg:"#0d0d1e", border:"#6699ff" },
+};
+
+const PC = [
+  { accent:"#6db8ff", bg:"#0a1520", border:"#6db8ff" },
+  { accent:"#ff88cc", bg:"#1a0a15", border:"#ff88cc" },
+];
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+function bmr({ sex, weightLbs, heightIn, age }) {
+  const kg = weightLbs * 0.453592, cm = heightIn * 2.54;
+  return sex === "male"
+    ? 10*kg + 6.25*cm - 5*age + 5
+    : 10*kg + 6.25*cm - 5*age - 161;
+}
+function calcTargets(p) {
+  if (!p?.age || !p?.weightLbs) return null;
+  const tdee = Math.round(bmr(p) * p.activity);
+  const cal  = Math.round(tdee - p.deficit);
+  const prot = Math.round(p.weightLbs * 0.85);
+  const fat  = Math.round((cal * 0.28) / 9);
+  const carb = Math.round((cal - prot*4 - fat*9) / 4);
+  return { tdee, calTarget: cal, proteinG: prot, fatG: fat, carbG: carb };
+}
+function scaled(item, g) {
+  const r = g / 100;
+  return {
+    cal: Math.round(item.cal100 * r),
+    p:   Math.round(item.p100  * r * 10) / 10,
+    f:   Math.round(item.f100  * r * 10) / 10,
+    c:   Math.round(item.c100  * r * 10) / 10,
+  };
+}
+function extractMacros(nutrients = []) {
+  const find = (terms) => {
+    const n = nutrients.find(n => terms.some(t => n.nutrientName?.toLowerCase().includes(t)));
+    return n?.value || 0;
+  };
+  return { cal100: find(["energy"]), p100: find(["protein"]),
+           f100: find(["total lipid","total fat"]), c100: find(["carbohydrate"]) };
+}
+
+// ── Shared UI ─────────────────────────────────────────────────────────────────
+const Label = ({children}) => (
+  <div style={{fontSize:12,color:"#555",fontWeight:700,letterSpacing:"0.07em",marginBottom:8}}>{children}</div>
+);
+const Section = ({children}) => <div style={{marginBottom:20}}>{children}</div>;
+
+function NumInput({value, onChange, suffix, width=100}) {
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:8}}>
+      <input type="number" value={value||""} onChange={e=>onChange(parseFloat(e.target.value)||0)}
+        style={{width,padding:"10px 12px",borderRadius:8,fontSize:16,background:"#ffffff0a",
+          border:"1px solid #ffffff22",color:"#fff",fontFamily:"inherit",textAlign:"center",minHeight:44}}/>
+      <span style={{color:"#555",fontSize:13}}>{suffix}</span>
+    </div>
+  );
+}
+
+function StatChip({label,value,unit,color,big}) {
+  return (
+    <div style={{flex:1,background:"#0d0d0d",borderRadius:8,padding:"10px 8px",textAlign:"center"}}>
+      <div style={{fontSize:big?20:16,fontWeight:800,color}}>{value}</div>
+      {unit&&<div style={{fontSize:10,color:"#444"}}>{unit}</div>}
+      <div style={{fontSize:10,color:"#444",marginTop:2,letterSpacing:"0.05em"}}>{label}</div>
+    </div>
+  );
+}
+
+function MacroBar({label,current,target,color}) {
+  const pct  = target ? Math.min(100,(current/target)*100) : 0;
+  const over = target && current > target;
+  return (
+    <div style={{flex:1}}>
+      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+        <span style={{fontSize:10,color:"#555",fontWeight:700,letterSpacing:"0.06em"}}>{label}</span>
+        <span style={{fontSize:10,color:over?"#e05252":color,fontWeight:700}}>
+          {current}g{target?`/${target}g`:""}
+        </span>
+      </div>
+      <div style={{height:5,background:"#ffffff0d",borderRadius:3,overflow:"hidden"}}>
+        <div style={{height:"100%",width:`${pct}%`,background:over?"#e05252":color,
+          borderRadius:3,transition:"width 0.3s"}}/>
+      </div>
+    </div>
+  );
+}
+
+function PortionBtn({value,selected,onClick}) {
+  return (
+    <button onClick={onClick} style={{padding:"6px 10px",borderRadius:6,fontSize:12,
+      background:selected?"#ffffff18":"transparent",color:selected?"#fff":"#555",
+      border:`1px solid ${selected?"#ffffff33":"#ffffff11"}`,cursor:"pointer",
+      fontFamily:"inherit",fontWeight:600,minWidth:44,minHeight:36}}>
+      {value}g
+    </button>
+  );
+}
+
+// ── Ingredient Card ───────────────────────────────────────────────────────────
+function IngCard({item, category, onAdd}) {
+  const [grams,setGrams] = useState(150);
+  const m = scaled(item, grams);
+  const s = CAT[category];
+  return (
+    <div style={{background:s.bg,border:`1px solid ${s.border}22`,borderRadius:12,padding:14,marginBottom:8}}>
+      <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+        <span style={{fontSize:24}}>{item.emoji}</span>
+        <div style={{flex:1}}>
+          <div style={{fontWeight:700,fontSize:15,color:"#eee"}}>{item.name}</div>
+          <div style={{fontSize:11,color:"#555"}}>per 100g · {item.cal100} cal</div>
+        </div>
+        <div style={{textAlign:"right"}}>
+          <div style={{fontSize:20,fontWeight:800,color:s.border}}>{m.cal}</div>
+          <div style={{fontSize:10,color:"#555"}}>cal</div>
+        </div>
+      </div>
+      <div style={{display:"flex",gap:6,marginBottom:10}}>
+        {[["P",m.p,"#6db8ff"],["F",m.f,"#ff9944"],["C",m.c,"#66cc88"]].map(([l,v,c])=>(
+          <div key={l} style={{background:"#ffffff08",borderRadius:6,padding:"4px 8px",
+            display:"flex",gap:4,alignItems:"baseline"}}>
+            <span style={{fontSize:10,color:c,fontWeight:700}}>{l}</span>
+            <span style={{fontSize:12,color:"#bbb",fontWeight:600}}>{v}g</span>
+          </div>
+        ))}
+      </div>
+      <div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap"}}>
+        {[100,150,200,250].map(p=><PortionBtn key={p} value={p} selected={grams===p} onClick={()=>setGrams(p)}/>)}
+        <input type="number" value={grams} onChange={e=>setGrams(Math.max(1,parseInt(e.target.value)||1))}
+          style={{width:56,padding:"6px 8px",borderRadius:6,fontSize:13,background:"#ffffff0a",
+            border:"1px solid #ffffff22",color:"#ccc",fontFamily:"inherit",textAlign:"center",minHeight:36}}/>
+      </div>
+      <button onClick={()=>onAdd({...item,grams,...m,category})} style={{width:"100%",background:s.border,
+        color:"#111",border:"none",borderRadius:8,padding:"12px 0",cursor:"pointer",
+        fontFamily:"inherit",fontWeight:700,fontSize:14}}>
+        + Add to Meal
+      </button>
+    </div>
+  );
+}
+
+// ── Search Card ───────────────────────────────────────────────────────────────
+function SearchCard({result, onAdd}) {
+  const [grams,setGrams] = useState(150);
+  const base = extractMacros(result.foodNutrients);
+  const m    = scaled(base, grams);
+  return (
+    <div style={{background:"#0d0d1e",border:"1px solid #6699ff22",borderRadius:12,padding:14,marginBottom:8}}>
+      <div style={{fontSize:13,color:"#aac4ff",fontWeight:600,marginBottom:8,lineHeight:1.4}}>
+        {result.description}
+      </div>
+      <div style={{display:"flex",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+        <span style={{fontSize:13,color:"#6699ff",fontWeight:700}}>{m.cal} cal</span>
+        {[["P",m.p,"#6db8ff"],["F",m.f,"#ff9944"],["C",m.c,"#66cc88"]].map(([l,v,c])=>(
+          <span key={l} style={{fontSize:12,color:c}}>· {l} {v}g</span>
+        ))}
+      </div>
+      <div style={{display:"flex",gap:8,alignItems:"center"}}>
+        <input type="number" value={grams} onChange={e=>setGrams(Math.max(1,parseInt(e.target.value)||1))}
+          style={{width:70,padding:"8px 10px",borderRadius:8,fontSize:13,background:"#ffffff0a",
+            border:"1px solid #ffffff22",color:"#aac4ff",fontFamily:"inherit",textAlign:"center"}}/>
+        <span style={{color:"#444",fontSize:12}}>grams</span>
+        <button onClick={()=>onAdd({name:result.description.slice(0,35),emoji:"🔍",grams,...m,
+          ...base,category:"search",tags:["custom"]})}
+          style={{marginLeft:"auto",background:"#6699ff",color:"#fff",border:"none",
+            borderRadius:8,padding:"10px 16px",cursor:"pointer",fontFamily:"inherit",fontWeight:700,fontSize:13}}>
+          Add
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Person Toggle ─────────────────────────────────────────────────────────────
+function PersonToggle({profiles, activeIdx, onChange}) {
+  return (
+    <div style={{display:"flex",background:"#ffffff08",borderRadius:10,padding:3,gap:3}}>
+      {profiles.map((p,i)=>{
+        const pc  = PC[i];
+        const act = i===activeIdx;
+        return (
+          <button key={i} onClick={()=>onChange(i)} style={{flex:1,padding:"7px 12px",borderRadius:8,
+            border:"none",background:act?pc.bg:"transparent",color:act?pc.accent:"#444",
+            fontFamily:"inherit",fontWeight:700,fontSize:13,cursor:"pointer",transition:"all 0.2s",
+            outline:act?`1px solid ${pc.border}44`:"none"}}>
+            {p.name||`Person ${i+1}`}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ── Profile Screen ────────────────────────────────────────────────────────────
+function ProfileScreen({profiles, activeIdx, onSave}) {
+  const [form,setForm] = useState({...profiles[activeIdx]});
+  const set = (k,v) => setForm(p=>({...p,[k]:v}));
+  const targets   = calcTargets(form);
+  const heightFt  = Math.floor((form.heightIn||70)/12);
+  const heightRem = (form.heightIn||70)%12;
+  const pc = PC[activeIdx];
+
+  return (
+    <div style={{padding:"0 16px 120px"}}>
+      <h2 style={{fontSize:18,fontWeight:800,color:pc.accent,marginBottom:4}}>
+        {form.name||"Person"}'s Profile
+      </h2>
+      <p style={{color:"#555",fontSize:13,marginBottom:20}}>
+        Personalizes your calorie and macro targets.
+      </p>
+
+      <Section>
+        <Label>Name</Label>
+        <input value={form.name||""} onChange={e=>set("name",e.target.value)} placeholder="e.g. James"
+          style={{width:"100%",padding:"12px 14px",borderRadius:8,fontSize:15,background:"#ffffff0a",
+            border:`1px solid ${pc.border}33`,color:"#fff",fontFamily:"inherit"}}/>
+      </Section>
+
+      <Section>
+        <Label>Sex</Label>
+        <div style={{display:"flex",gap:8}}>
+          {["male","female"].map(s=>(
+            <button key={s} onClick={()=>set("sex",s)} style={{flex:1,padding:"12px 8px",borderRadius:8,
+              fontSize:14,background:form.sex===s?pc.bg:"transparent",
+              border:`1px solid ${form.sex===s?pc.border:"#ffffff11"}`,
+              color:form.sex===s?pc.accent:"#555",cursor:"pointer",fontFamily:"inherit",fontWeight:600}}>
+              {s==="male"?"👨 Male":"👩 Female"}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section>
+        <Label>Age</Label>
+        <NumInput value={form.age} onChange={v=>set("age",v)} suffix="years"/>
+      </Section>
+
+      <Section>
+        <Label>Height</Label>
+        <div style={{display:"flex",gap:10}}>
+          <NumInput value={heightFt}  onChange={v=>set("heightIn",v*12+heightRem)} suffix="ft" width={80}/>
+          <NumInput value={heightRem} onChange={v=>set("heightIn",heightFt*12+v)}  suffix="in" width={80}/>
+        </div>
+      </Section>
+
+      <Section>
+        <Label>Current Weight</Label>
+        <NumInput value={form.weightLbs} onChange={v=>set("weightLbs",v)} suffix="lbs"/>
+      </Section>
+
+      <Section>
+        <Label>Daily Activity Level</Label>
+        {ACTIVITY.map((a,i)=>(
+          <button key={i} onClick={()=>set("activity",a.value)} style={{display:"block",width:"100%",
+            textAlign:"left",marginBottom:6,padding:"12px 14px",borderRadius:8,fontSize:14,
+            background:form.activity===a.value?pc.bg:"transparent",
+            border:`1px solid ${form.activity===a.value?pc.border:"#ffffff11"}`,
+            color:form.activity===a.value?pc.accent:"#555",cursor:"pointer",fontFamily:"inherit"}}>
+            {a.label}
+          </button>
+        ))}
+      </Section>
+
+      <Section>
+        <Label>Weight Loss Goal</Label>
+        {GOALS.map((g,i)=>(
+          <button key={i} onClick={()=>set("deficit",g.deficit)} style={{display:"block",width:"100%",
+            textAlign:"left",marginBottom:6,padding:"12px 14px",borderRadius:8,fontSize:14,
+            background:form.deficit===g.deficit?pc.bg:"transparent",
+            border:`1px solid ${form.deficit===g.deficit?pc.border:"#ffffff11"}`,
+            color:form.deficit===g.deficit?pc.accent:"#555",cursor:"pointer",fontFamily:"inherit"}}>
+            {g.label}
+          </button>
+        ))}
+      </Section>
+
+      <Section>
+        <Label>Meals Per Day</Label>
+        <div style={{display:"flex",gap:8}}>
+          {[1,2,3].map(n=>(
+            <button key={n} onClick={()=>set("meals",n)} style={{flex:1,padding:"12px 8px",
+              borderRadius:8,fontSize:16,fontWeight:700,
+              background:(form.meals||2)===n?pc.bg:"transparent",
+              border:`1px solid ${(form.meals||2)===n?pc.border:"#ffffff11"}`,
+              color:(form.meals||2)===n?pc.accent:"#555",
+              cursor:"pointer",fontFamily:"inherit"}}>
+              {n}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section>
+        <Label>Snacks Per Day</Label>
+        <div style={{display:"flex",gap:8}}>
+          {[0,1,2,3].map(n=>(
+            <button key={n} onClick={()=>set("snacks",n)} style={{flex:1,padding:"12px 8px",
+              borderRadius:8,fontSize:16,fontWeight:700,
+              background:(form.snacks??2)===n?pc.bg:"transparent",
+              border:`1px solid ${(form.snacks??2)===n?pc.border:"#ffffff11"}`,
+              color:(form.snacks??2)===n?pc.accent:"#555",
+              cursor:"pointer",fontFamily:"inherit"}}>
+              {n===0?"None":n}
+            </button>
+          ))}
+        </div>
+        {(form.snacks??2)>0&&(
+          <div style={{marginTop:10}}>
+            <div style={{fontSize:12,color:"#555",marginBottom:6}}>Calories budgeted per snack</div>
+            <div style={{display:"flex",gap:8}}>
+              {[100,150,200,250,300].map(n=>(
+                <button key={n} onClick={()=>set("snackCal",n)} style={{flex:1,padding:"8px 4px",
+                  borderRadius:6,fontSize:12,fontWeight:700,
+                  background:(form.snackCal||200)===n?pc.bg:"transparent",
+                  border:`1px solid ${(form.snackCal||200)===n?pc.border:"#ffffff11"}`,
+                  color:(form.snackCal||200)===n?pc.accent:"#555",
+                  cursor:"pointer",fontFamily:"inherit"}}>
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </Section>
+
+      {targets&&(()=>{
+        const ms    = form.meals||2;
+        const sn    = form.snacks??2;
+        const sc    = form.snackCal||200;
+        const snBud = sn*sc;
+        const mCal  = Math.round(Math.max(targets.calTarget-snBud,400)/ms);
+        return (
+        <div style={{background:"#111",border:"1px solid #ffffff0a",borderRadius:12,padding:16,marginBottom:16}}>
+          <div style={{fontSize:11,color:"#444",fontWeight:700,letterSpacing:"0.07em",marginBottom:12}}>
+            CALCULATED TARGETS
+          </div>
+          <div style={{display:"flex",gap:8,marginBottom:10}}>
+            <StatChip label="TDEE"   value={targets.tdee}      unit="cal/day" color="#666"/>
+            <StatChip label="Target" value={targets.calTarget} unit="cal/day" color={pc.accent} big/>
+          </div>
+          <div style={{display:"flex",gap:8,marginBottom:10}}>
+            <StatChip label="Protein" value={`${targets.proteinG}g`} color="#6db8ff"/>
+            <StatChip label="Fat"     value={`${targets.fatG}g`}     color="#ff9944"/>
+            <StatChip label="Carbs"   value={`${targets.carbG}g`}    color="#66cc88"/>
+          </div>
+          <div style={{background:"#0d0d0d",borderRadius:8,padding:"10px 12px"}}>
+            <div style={{fontSize:11,color:"#444",fontWeight:700,letterSpacing:"0.06em",marginBottom:6}}>DAILY SPLIT</div>
+            <div style={{fontSize:13,color:"#666",lineHeight:1.8}}>
+              <span style={{color:pc.accent,fontWeight:700}}>{ms} meal{ms>1?"s":""}</span>
+              {" × "}<span style={{color:"#eee",fontWeight:700}}>{mCal} cal</span>
+              {sn>0&&<>
+                {"  +  "}
+                <span style={{color:pc.accent,fontWeight:700}}>{sn} snack{sn>1?"s":""}</span>
+                {" × "}<span style={{color:"#eee",fontWeight:700}}>{sc} cal</span>
+              </>}
+            </div>
+          </div>
+        </div>
+        );
+      })()}
+
+      <button onClick={()=>onSave(form)} style={{width:"100%",background:pc.bg,
+        border:`1px solid ${pc.border}`,color:pc.accent,borderRadius:10,padding:"14px 0",
+        cursor:"pointer",fontFamily:"inherit",fontWeight:700,fontSize:15}}>
+        Save {form.name||"Profile"} ✓
+      </button>
+    </div>
+  );
+}
+
+// ── Saved Screen ──────────────────────────────────────────────────────────────
+function SavedScreen({saved, onLoad, onDelete}) {
+  if (!saved.length) return (
+    <div style={{padding:40,textAlign:"center"}}>
+      <div style={{fontSize:48,marginBottom:12}}>🧊</div>
+      <div style={{color:"#444",fontSize:15}}>No saved meals yet.</div>
+      <div style={{color:"#333",fontSize:13,marginTop:6}}>Build and name a meal to save it here.</div>
+    </div>
+  );
+  return (
+    <div style={{padding:"0 16px 120px"}}>
+      <h2 style={{fontSize:18,fontWeight:800,color:"#fff",marginBottom:16}}>Saved Meals</h2>
+      {saved.map(m=>(
+        <div key={m.id} style={{background:"#111",border:"1px solid #ffffff0a",
+          borderRadius:12,padding:14,marginBottom:10}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
+            <div>
+              <div style={{fontWeight:700,fontSize:16,color:"#eee"}}>{m.name}</div>
+              <div style={{color:"#444",fontSize:12,marginTop:2}}>{m.items.length} ingredients</div>
+            </div>
+            <div style={{textAlign:"right"}}>
+              <div style={{fontSize:20,fontWeight:800,color:"#d4a820"}}>{Math.round(m.totalCal)}</div>
+              <div style={{fontSize:10,color:"#444"}}>cal</div>
+            </div>
+          </div>
+          <div style={{display:"flex",gap:6,marginBottom:12}}>
+            {[["P",m.totalP,"#6db8ff"],["F",m.totalF,"#ff9944"],["C",m.totalC,"#66cc88"]].map(([l,v,c])=>(
+              <div key={l} style={{background:"#ffffff08",borderRadius:6,padding:"4px 10px",
+                display:"flex",gap:4,alignItems:"baseline"}}>
+                <span style={{fontSize:10,color:c,fontWeight:700}}>{l}</span>
+                <span style={{fontSize:12,color:"#bbb"}}>{Math.round(v)}g</span>
+              </div>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:8}}>
+            <button onClick={()=>onLoad(m)} style={{flex:1,background:"#1a1a2e",
+              border:"1px solid #6699ff",color:"#6699ff",borderRadius:8,padding:"10px 0",
+              cursor:"pointer",fontFamily:"inherit",fontWeight:700,fontSize:13}}>
+              Load into Builder
+            </button>
+            <button onClick={()=>onDelete(m.id)} style={{background:"transparent",
+              border:"1px solid #e0525222",color:"#e05252",borderRadius:8,
+              padding:"10px 14px",cursor:"pointer",fontSize:16}}>✕</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+const DEFAULT_PROFILES = [
+  { name:"James", sex:"male",   age:43, heightIn:70, weightLbs:200, activity:1.375, deficit:500, meals:2, snacks:2, snackCal:200 },
+  { name:"Wife",  sex:"female", age:43, heightIn:65, weightLbs:260, activity:1.375, deficit:500, meals:2, snacks:2, snackCal:200 },
+];
+
+function App() {
+  const [tab,           setTab]           = useState("build");
+  const [activeCat,     setActiveCat]     = useState("protein");
+  const [profiles,      setProfiles]      = useLocalStorage("mf_profiles", DEFAULT_PROFILES);
+  const [activePerson,  setActivePerson]  = useLocalStorage("mf_activePerson", 0);
+  const [meal,          setMeal]          = useState([]);
+  const [saved,         setSaved]         = useLocalStorage("mf_saved", []);
+  const [saveName,      setSaveName]      = useState("");
+  const [searchQ,       setSearchQ]       = useState("");
+  const [searchRes,     setSearchRes]     = useState([]);
+  const [searching,     setSearching]     = useState(false);
+  const [flavorText,    setFlavorText]    = useState("");
+  const [loadingFlavor, setLoadingFlavor] = useState(false);
+  const [macroMode,     setMacroMode]     = useLocalStorage("mf_macroMode", "meal"); // "meal" | "day"
+  const [loggedMeals,   setLoggedMeals]   = useLocalStorage("mf_loggedMeals", []);
+  const searchTO = useRef(null);
+
+  const pc      = PC[activePerson];
+  const profile = profiles[activePerson];
+  const targets = calcTargets(profile);
+
+  // Daily targets
+  const dayT = targets
+    ? { cal:targets.calTarget, p:targets.proteinG, f:targets.fatG, c:targets.carbG }
+    : { cal:1750, p:150, f:55, c:175 };
+
+  // Per-meal target: daily minus snack budget, divided by meal count
+  const meals     = profile.meals    || 2;
+  const snacks    = profile.snacks   || 0;
+  const snackCal  = profile.snackCal || 200;
+  const snackBudget = snacks * snackCal;
+  const mealCalBudget = Math.max(dayT.cal - snackBudget, 400);
+  const mealRatio = mealCalBudget / dayT.cal;
+  const mealT = {
+    cal: Math.round(mealCalBudget / meals),
+    p:   Math.round(dayT.p * mealRatio / meals),
+    f:   Math.round(dayT.f * mealRatio / meals),
+    c:   Math.round(dayT.c * mealRatio / meals),
+  };
+  const snackT = snacks > 0 ? { cal: snackCal } : null;
+
+  // Current meal totals
+  const totals = meal.reduce((a,i)=>({
+    cal:a.cal+i.cal, p:a.p+(i.p||0), f:a.f+(i.f||0), c:a.c+(i.c||0)
+  }),{cal:0,p:0,f:0,c:0});
+
+  // Logged meals totals (today)
+  const loggedTotals = loggedMeals.filter(m=>m.person===activePerson).reduce((a,m)=>({
+    cal:a.cal+m.cal, p:a.p+m.p, f:a.f+m.f, c:a.c+m.c
+  }),{cal:0,p:0,f:0,c:0});
+
+  // What to show in header depends on mode
+  const displayTotals  = macroMode==="day" ? loggedTotals : totals;
+  const displayTargets = macroMode==="day" ? dayT         : mealT;
+
+  const calPct = Math.min(100,(displayTotals.cal/displayTargets.cal)*100);
+  const calOver = displayTotals.cal > displayTargets.cal;
+
+  const addItem    = useCallback((item)=>setMeal(p=>[...p,{...item,uid:Date.now()+Math.random()}]),[]);
+  const removeItem = useCallback((uid) =>setMeal(p=>p.filter(i=>i.uid!==uid)),[]);
+
+  const switchPerson = (idx)=>{ setActivePerson(idx); setFlavorText(""); };
+
+  const doSearch = useCallback(async (q)=>{
+    if (!q.trim()||q.length<3){setSearchRes([]);return;}
+    setSearching(true);
+    try {
+      const res  = await fetch(`${USDA_BASE}/foods/search?query=${encodeURIComponent(q)}&dataType=Foundation,SR%20Legacy&pageSize=6&api_key=${USDA_KEY}`);
+      const data = await res.json();
+      setSearchRes(data.foods||[]);
+    } catch { setSearchRes([]); }
+    finally { setSearching(false); }
+  },[]);
+
+  const onSearchChange = e=>{
+    const q=e.target.value; setSearchQ(q);
+    clearTimeout(searchTO.current);
+    searchTO.current=setTimeout(()=>doSearch(q),500);
+  };
+
+  const getFlavorProfile = async ()=>{
+    if (!meal.length) return;
+    setLoadingFlavor(true); setFlavorText("");
+    const list=meal.map(i=>`${i.name} (${i.grams}g)`).join(", ");
+    try {
+      const res=await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+          model:"claude-sonnet-4-20250514", max_tokens:1000,
+          system:"You are a practical weight-loss meal prep assistant. Be direct, specific, no fluff.",
+          messages:[{role:"user",content:
+            `Meal: ${list}. Total: ${Math.round(totals.cal)} cal, P:${Math.round(totals.p)}g F:${Math.round(totals.f)}g C:${Math.round(totals.c)}g\n\nGive me:\n1. FLAVOR PROFILE: What this tastes like (2 sentences)\n2. SEASONING: 3-4 specific spices/sauces with amounts\n3. FREEZE TIP: How to freeze and reheat this specific combo\n4. SATIETY RATING: X/10 with one sentence why\n\nNo preamble. Be specific.`
+          }]
+        })
+      });
+      const data=await res.json();
+      setFlavorText(data.content?.find(b=>b.type==="text")?.text||"No response.");
+    } catch { setFlavorText("Couldn't reach the API. Make sure you're connected to the internet."); }
+    finally { setLoadingFlavor(false); }
+  };
+
+  const saveMeal=()=>{
+    if (!saveName.trim()||!meal.length) return;
+    setSaved(p=>[...p,{name:saveName,items:meal,id:Date.now(),
+      totalCal:totals.cal,totalP:totals.p,totalF:totals.f,totalC:totals.c}]);
+    setSaveName("");
+  };
+
+  const logMeal=()=>{
+    if (!meal.length) return;
+    setLoggedMeals(p=>[...p,{
+      id:Date.now(), person:activePerson,
+      name:saveName.trim()||`Meal ${loggedMeals.filter(m=>m.person===activePerson).length+1}`,
+      cal:totals.cal, p:totals.p, f:totals.f, c:totals.c,
+      items:meal, time:new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})
+    }]);
+    setMeal([]); setFlavorText(""); setSaveName("");
+  };
+
+  const TABS=[
+    {id:"build",  icon:"🧱",label:"Build"},
+    {id:"saved",  icon:"🧊",label:"Saved"},
+    {id:"profile",icon:"👤",label:"Profile"},
+  ];
+
+  return (
+    <div style={{maxWidth:480,margin:"0 auto",background:"#0d0d0d",minHeight:"100vh",
+      fontFamily:"'DM Sans',sans-serif",position:"relative"}}>
+
+      {/* Header */}
+      <div style={{background:"#0d0d0d",borderBottom:"1px solid #ffffff08",
+        padding:"14px 16px 12px",position:"sticky",top:0,zIndex:20}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:10}}>
+          <span style={{fontSize:18,fontWeight:800,color:"#fff",letterSpacing:"-0.02em"}}>MEAL FORGE</span>
+          <PersonToggle profiles={profiles} activeIdx={activePerson} onChange={switchPerson}/>
+        </div>
+
+        {/* Mode toggle */}
+        <div style={{display:"flex",background:"#ffffff08",borderRadius:8,padding:3,gap:3,marginBottom:10}}>
+          {[["meal","🍽 This Meal"],["day","📅 My Day"]].map(([m,label])=>(
+            <button key={m} onClick={()=>setMacroMode(m)} style={{flex:1,padding:"7px 8px",
+              borderRadius:6,border:"none",fontFamily:"inherit",fontSize:12,fontWeight:700,
+              cursor:"pointer",transition:"all 0.2s",
+              background:macroMode===m?pc.bg:"transparent",
+              color:macroMode===m?pc.accent:"#444",
+              outline:macroMode===m?`1px solid ${pc.border}44`:"none"}}>
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Context label */}
+        <div style={{fontSize:11,color:pc.accent,fontWeight:700,letterSpacing:"0.06em",marginBottom:8}}>
+          {profile.name?.toUpperCase()||"PERSON"} · {macroMode==="meal"
+            ? `${mealT.cal} CAL / MEAL${snackT?` · ${snackT.cal} CAL / SNACK`:""}`
+            : `${Math.round(displayTotals.cal)} / ${dayT.cal} CAL TODAY`}
+        </div>
+
+        {/* Calorie bar */}
+        <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:8}}>
+          <div style={{flex:1,height:10,background:"#ffffff08",borderRadius:5,overflow:"hidden"}}>
+            <div style={{height:"100%",width:`${calPct}%`,
+              background:calOver?"#e05252":calPct>85?"#d4a820":pc.accent,
+              borderRadius:5,transition:"width 0.3s"}}/>
+          </div>
+          <span style={{fontWeight:800,fontSize:17,color:calOver?"#e05252":"#fff",minWidth:50,textAlign:"right"}}>
+            {Math.round(displayTotals.cal)}
+          </span>
+          <span style={{color:"#333",fontSize:13}}>/ {displayTargets.cal}</span>
+        </div>
+
+        {/* Macro bars */}
+        <div style={{display:"flex",gap:10}}>
+          <MacroBar label="PROTEIN" current={Math.round(displayTotals.p)} target={displayTargets.p} color="#6db8ff"/>
+          <MacroBar label="FAT"     current={Math.round(displayTotals.f)} target={displayTargets.f} color="#ff9944"/>
+          <MacroBar label="CARBS"   current={Math.round(displayTotals.c)} target={displayTargets.c} color="#66cc88"/>
+        </div>
+      </div>
+
+      {/* Profile Tab */}
+      {tab==="profile"&&(
+        <div style={{paddingTop:16}}>
+          <ProfileScreen profiles={profiles} activeIdx={activePerson}
+            onSave={updated=>{
+              setProfiles(p=>p.map((x,i)=>i===activePerson?updated:x));
+              setTab("build");
+            }}/>
+        </div>
+      )}
+
+      {/* Saved Tab */}
+      {tab==="saved"&&(
+        <div style={{paddingTop:16}}>
+          <SavedScreen saved={saved}
+            onLoad={m=>{setMeal(m.items.map(i=>({...i,uid:Date.now()+Math.random()})));setTab("build");}}
+            onDelete={id=>setSaved(p=>p.filter(m=>m.id!==id))}/>
+        </div>
+      )}
+
+      {/* Build Tab */}
+      {tab==="build"&&(
+        <div style={{paddingTop:12,paddingBottom:110}}>
+
+          {/* Current Meal */}
+          {meal.length>0&&(
+            <div style={{padding:"0 16px",marginBottom:16}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                <span style={{fontSize:11,color:"#444",fontWeight:700,letterSpacing:"0.07em"}}>CURRENT MEAL</span>
+                <button onClick={()=>{setMeal([]);setFlavorText("");}} style={{background:"transparent",
+                  border:"1px solid #e0525222",color:"#e05252",padding:"4px 10px",
+                  borderRadius:6,cursor:"pointer",fontSize:12,fontFamily:"inherit"}}>Clear</button>
+              </div>
+
+              {meal.map(item=>{
+                const s=CAT[item.category]||CAT.search;
+                return (
+                  <div key={item.uid} style={{display:"flex",alignItems:"center",gap:10,
+                    padding:"10px 0",borderBottom:"1px solid #ffffff08"}}>
+                    <span style={{fontSize:20}}>{item.emoji}</span>
+                    <div style={{flex:1}}>
+                      <div style={{fontSize:14,color:"#ddd",fontWeight:500}}>{item.name}</div>
+                      <div style={{fontSize:11,color:"#444",display:"flex",gap:8,marginTop:2}}>
+                        <span>{item.grams}g</span>
+                        <span style={{color:"#6db8ff"}}>P {Math.round(item.p||0)}g</span>
+                        <span style={{color:"#ff9944"}}>F {Math.round(item.f||0)}g</span>
+                        <span style={{color:"#66cc88"}}>C {Math.round(item.c||0)}g</span>
+                      </div>
+                    </div>
+                    <span style={{color:s.border,fontWeight:700,fontSize:15}}>{item.cal}</span>
+                    <button onClick={()=>removeItem(item.uid)} style={{background:"transparent",
+                      border:"none",color:"#333",cursor:"pointer",fontSize:22,padding:"0 4px",
+                      minHeight:44,minWidth:36,display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
+                  </div>
+                );
+              })}
+
+              <button onClick={getFlavorProfile} disabled={loadingFlavor} style={{width:"100%",marginTop:12,
+                background:loadingFlavor?"#0d0d1e":"linear-gradient(135deg,#12103a,#1e103a)",
+                border:"1px solid #6644aa55",color:loadingFlavor?"#444":"#aa88ff",
+                borderRadius:10,padding:"14px 0",cursor:loadingFlavor?"default":"pointer",
+                fontFamily:"inherit",fontWeight:700,fontSize:14}}>
+                {loadingFlavor?"✦ Analyzing flavors...":"✦ Get Flavor Profile + Seasoning"}
+              </button>
+
+              {flavorText&&(
+                <div style={{marginTop:10,background:"#0a0a1a",border:"1px solid #4444aa33",
+                  borderRadius:10,padding:14}}>
+                  {flavorText.split("\n").filter(Boolean).map((line,i)=>(
+                    <p key={i} style={{margin:"0 0 8px",fontSize:13,lineHeight:1.65,
+                      color:/^\d\./.test(line)?"#aa88ff":"#8888bb",
+                      fontWeight:/^\d\./.test(line)?700:400}}>{line}</p>
+                  ))}
+                </div>
+              )}
+
+              <div style={{display:"flex",gap:8,marginTop:12}}>
+                <input placeholder="Name this meal..." value={saveName}
+                  onChange={e=>setSaveName(e.target.value)}
+                  style={{flex:1,padding:"12px 14px",borderRadius:8,fontSize:14,
+                    background:"#ffffff08",border:"1px solid #ffffff11",
+                    color:"#ccc",fontFamily:"inherit",minHeight:44}}/>
+                <button onClick={saveMeal} style={{background:"#0f2210",border:"1px solid #4caf50",
+                  color:"#4caf50",padding:"12px 12px",borderRadius:8,cursor:"pointer",
+                  fontFamily:"inherit",fontWeight:700,fontSize:13,whiteSpace:"nowrap"}}>
+                  Save 🧊
+                </button>
+                <button onClick={logMeal} style={{background:"#1a1020",border:"1px solid #aa88ff",
+                  color:"#aa88ff",padding:"12px 12px",borderRadius:8,cursor:"pointer",
+                  fontFamily:"inherit",fontWeight:700,fontSize:13,whiteSpace:"nowrap"}}>
+                  Log 📅
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Logged meals (Day mode) */}
+          {macroMode==="day"&&loggedMeals.filter(m=>m.person===activePerson).length>0&&(
+            <div style={{padding:"0 16px",marginBottom:16}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                <span style={{fontSize:11,color:"#444",fontWeight:700,letterSpacing:"0.07em"}}>TODAY'S LOG</span>
+                <button onClick={()=>setLoggedMeals(p=>p.filter(m=>m.person!==activePerson))}
+                  style={{background:"transparent",border:"1px solid #e0525222",color:"#e05252",
+                    padding:"4px 10px",borderRadius:6,cursor:"pointer",fontSize:12,fontFamily:"inherit"}}>
+                  Clear Day
+                </button>
+              </div>
+              {loggedMeals.filter(m=>m.person===activePerson).map(m=>(
+                <div key={m.id} style={{display:"flex",alignItems:"center",gap:10,
+                  padding:"10px 0",borderBottom:"1px solid #ffffff08"}}>
+                  <div style={{flex:1}}>
+                    <div style={{fontSize:14,color:"#ddd",fontWeight:500}}>{m.name}</div>
+                    <div style={{fontSize:11,color:"#444",display:"flex",gap:8,marginTop:2}}>
+                      <span>{m.time}</span>
+                      <span style={{color:"#6db8ff"}}>P {Math.round(m.p)}g</span>
+                      <span style={{color:"#ff9944"}}>F {Math.round(m.f)}g</span>
+                      <span style={{color:"#66cc88"}}>C {Math.round(m.c)}g</span>
+                    </div>
+                  </div>
+                  <span style={{color:"#d4a820",fontWeight:700,fontSize:15}}>{Math.round(m.cal)}</span>
+                  <button onClick={()=>setLoggedMeals(p=>p.filter(x=>x.id!==m.id))}
+                    style={{background:"transparent",border:"none",color:"#333",cursor:"pointer",
+                      fontSize:22,padding:"0 4px",minHeight:44,minWidth:36,
+                      display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Category Tabs */}
+          <div style={{padding:"0 16px",marginBottom:12}}>
+            <div style={{display:"flex",gap:6}}>
+              {["protein","carb","veggie","search"].map(cat=>{
+                const s=CAT[cat], act=activeCat===cat;
+                return (
+                  <button key={cat} onClick={()=>setActiveCat(cat)} style={{flex:1,
+                    padding:"10px 4px",borderRadius:8,fontSize:12,
+                    background:act?s.bg:"transparent",
+                    border:`1px solid ${act?s.border:"#ffffff0a"}`,
+                    color:act?s.border:"#333",cursor:"pointer",fontFamily:"inherit",
+                    fontWeight:700,minHeight:52}}>
+                    <div style={{fontSize:18}}>
+                      {cat==="protein"?"💪":cat==="carb"?"⚡":cat==="veggie"?"🥦":"🔍"}
+                    </div>
+                    <div style={{fontSize:10,marginTop:2,letterSpacing:"0.04em"}}>
+                      {cat==="protein"?"Protein":cat==="carb"?"Carbs":cat==="veggie"?"Veggie":"Search"}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Items */}
+          <div style={{padding:"0 16px"}}>
+            {activeCat==="search"?(
+              <>
+                <input placeholder="Search USDA database..." value={searchQ} onChange={onSearchChange}
+                  style={{width:"100%",padding:"13px 14px",borderRadius:10,background:"#0d0d1e",
+                    border:"1px solid #6699ff33",color:"#aac4ff",fontFamily:"inherit",
+                    fontSize:15,marginBottom:12,minHeight:48}}/>
+                {searching&&<div style={{color:"#444",textAlign:"center",padding:16}}>Searching USDA...</div>}
+                {searchRes.map(r=><SearchCard key={r.fdcId} result={r} onAdd={addItem}/>)}
+              </>
+            ):(
+              QUICK_ITEMS[activeCat]?.map(item=>(
+                <IngCard key={item.name} item={item} category={activeCat} onAdd={addItem}/>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Nav */}
+      <div style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",
+        width:"100%",maxWidth:480,background:"#0d0d0d",borderTop:"1px solid #ffffff0a",
+        display:"flex",zIndex:30,paddingBottom:"env(safe-area-inset-bottom,0px)"}}>
+        {TABS.map(t=>(
+          <button key={t.id} onClick={()=>setTab(t.id)} style={{flex:1,padding:"12px 0 10px",
+            background:"transparent",border:"none",color:tab===t.id?"#fff":"#333",
+            cursor:"pointer",fontFamily:"inherit",display:"flex",flexDirection:"column",
+            alignItems:"center",gap:3}}>
+            <span style={{fontSize:20}}>{t.icon}</span>
+            <span style={{fontSize:11,fontWeight:tab===t.id?700:400,letterSpacing:"0.04em"}}>{t.label}</span>
+            {tab===t.id&&<div style={{width:20,height:2,background:"#fff",borderRadius:1}}/>}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
