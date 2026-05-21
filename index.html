@@ -112,7 +112,8 @@ const GOALS = [
 
 const QUICK_ITEMS = {
   protein: [
-    { name:"Chicken Thigh",      emoji:"🍗", cal100:209, p100:20,  f100:12,  c100:0  },
+    { name:"Chicken Thigh (skin-on)", emoji:"🍗", cal100:209, p100:20,  f100:12,  c100:0  },
+    { name:"Chicken Thigh (skinless)", emoji:"🍗", cal100:177, p100:26,  f100:8,   c100:0  },
     { name:"Ground Beef 90/10",  emoji:"🥩", cal100:215, p100:26,  f100:10,  c100:0  },
     { name:"Ground Turkey 93%",  emoji:"🦃", cal100:163, p100:22,  f100:7,   c100:0  },
     { name:"Small Shrimp",       emoji:"🍤", cal100:99,  p100:20,  f100:1,   c100:0  },
@@ -585,7 +586,24 @@ function App() {
   const [loadingFlavor, setLoadingFlavor] = useState(false);
   const [macroMode,     setMacroMode]     = useLocalStorage("mf_macroMode", "meal"); // "meal" | "day"
   const [loggedMeals,   setLoggedMeals]   = useLocalStorage("mf_loggedMeals", []);
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [installed,     setInstalled]     = useState(false);
   const searchTO = useRef(null);
+
+  useEffect(()=>{
+    const handler = e=>{ e.preventDefault(); setInstallPrompt(e); };
+    window.addEventListener("beforeinstallprompt", handler);
+    window.addEventListener("appinstalled", ()=>{ setInstalled(true); setInstallPrompt(null); });
+    if(window.matchMedia("(display-mode: standalone)").matches) setInstalled(true);
+    return ()=>window.removeEventListener("beforeinstallprompt", handler);
+  },[]);
+
+  const doInstall = async ()=>{
+    if(!installPrompt) return;
+    installPrompt.prompt();
+    const {outcome} = await installPrompt.userChoice;
+    if(outcome==="accepted"){ setInstalled(true); setInstallPrompt(null); }
+  };
 
   const pc      = PC[activePerson];
   const profile = profiles[activePerson];
@@ -703,7 +721,19 @@ function App() {
       <div style={{background:"#0d0d0d",borderBottom:"1px solid #ffffff08",
         padding:"14px 16px 12px",position:"sticky",top:0,zIndex:20}}>
         <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:10}}>
-          <span style={{fontSize:18,fontWeight:800,color:"#fff",letterSpacing:"-0.02em"}}>MEAL FORGE</span>
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <span style={{fontSize:18,fontWeight:800,color:"#fff",letterSpacing:"-0.02em"}}>MEAL FORGE</span>
+            {installed&&<span style={{fontSize:10,color:"#4caf50",fontWeight:700,letterSpacing:"0.05em"}}>✓ INSTALLED</span>}
+            {installPrompt&&!installed&&(
+              <button onClick={doInstall} style={{
+                background:"linear-gradient(135deg,#1a2a1a,#0f2210)",
+                border:"1px solid #4caf50",color:"#4caf50",
+                borderRadius:6,padding:"5px 10px",cursor:"pointer",
+                fontFamily:"inherit",fontWeight:700,fontSize:11,
+                letterSpacing:"0.04em",whiteSpace:"nowrap"
+              }}>⬇ Install App</button>
+            )}
+          </div>
           <PersonToggle profiles={profiles} activeIdx={activePerson} onChange={switchPerson}/>
         </div>
 
